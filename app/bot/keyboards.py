@@ -32,6 +32,13 @@ def add_category_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def main_menu_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="В главное меню")]],
+        resize_keyboard=True,
+    )
+
+
 def category_actions_reply_keyboard(*, is_system: bool) -> ReplyKeyboardMarkup:
     buttons = [KeyboardButton(text="Добавить задачку")]
     if not is_system:

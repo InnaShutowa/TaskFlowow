@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.bot.keyboards import (
     add_category_reply_keyboard,
     category_actions_reply_keyboard,
+    main_menu_reply_keyboard,
     start_keyboard,
 )
 from app.services.categories import (
@@ -31,6 +32,7 @@ from app.services.users import register_user
 logger = logging.getLogger(__name__)
 router = Router(name="start")
 _navigation_message_ids: dict[int, set[int]] = {}
+_category_list_prompt_message_ids: dict[int, set[int]] = {}
 _dialog_user_message_ids: dict[int, set[int]] = {}
 _active_add_dialog_chats: set[int] = set()
 
@@ -59,6 +61,12 @@ def _track_navigation_message(message: Message) -> None:
     _navigation_message_ids.setdefault(message.chat.id, set()).add(message.message_id)
 
 
+def _track_category_list_prompt(message: Message) -> None:
+    _category_list_prompt_message_ids.setdefault(message.chat.id, set()).add(
+        message.message_id
+    )
+
+
 def _track_dialog_user_message(message: Message) -> None:
     _dialog_user_message_ids.setdefault(message.chat.id, set()).add(message.message_id)
 
@@ -82,11 +90,16 @@ router.message.outer_middleware(AddDialogMessageTrackingMiddleware())
 
 def _forget_navigation_message(chat_id: int, message_id: int) -> None:
     message_ids = _navigation_message_ids.get(chat_id)
-    if message_ids is None:
-        return
-    message_ids.discard(message_id)
-    if not message_ids:
-        _navigation_message_ids.pop(chat_id, None)
+    if message_ids is not None:
+        message_ids.discard(message_id)
+        if not message_ids:
+            _navigation_message_ids.pop(chat_id, None)
+
+    prompt_message_ids = _category_list_prompt_message_ids.get(chat_id)
+    if prompt_message_ids is not None:
+        prompt_message_ids.discard(message_id)
+        if not prompt_message_ids:
+            _category_list_prompt_message_ids.pop(chat_id, None)
 
 
 async def _send_navigation_message(
@@ -112,6 +125,7 @@ async def _delete_navigation_messages(
     additional_message_ids: tuple[int, ...] = (),
 ) -> None:
     message_ids = set(_navigation_message_ids.get(chat_id, set()))
+    message_ids.update(_category_list_prompt_message_ids.get(chat_id, set()))
     message_ids.update(additional_message_ids)
     semaphore = asyncio.Semaphore(4)
 
@@ -254,6 +268,7 @@ async def ask_category_name(message: Message) -> None:
         message.bot,
         chat_id=message.chat.id,
         text="Укажи название для новой категории💜",
+        reply_markup=main_menu_reply_keyboard(),
     )
 
 
@@ -265,6 +280,7 @@ async def ask_task_name(message: Message) -> None:
         message.bot,
         chat_id=message.chat.id,
         text="Укажи название задачи💜",
+        reply_markup=main_menu_reply_keyboard(),
     )
 
 
@@ -320,12 +336,13 @@ async def show_categories(
         text="Твои категории:",
         reply_markup=keyboard,
     )
-    await _send_navigation_message(
+    category_list_prompt = await _send_navigation_message(
         callback.bot,
         chat_id=chat_id,
         text="Добавить новую категорию можно кнопкой ниже.",
         reply_markup=add_category_reply_keyboard(),
     )
+    _track_category_list_prompt(category_list_prompt)
 
 
 @router.callback_query(F.data == "tasks")
