@@ -161,3 +161,102 @@ async def get_today_tasks_for_category(
         raise
     finally:
         await session.close()
+
+
+async def set_task_completed_for_user(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    telegram_id: int,
+    task_id: int,
+    completed: bool,
+) -> bool | None:
+    """Set a task's completion state; return None if it is unavailable."""
+
+    session = session_factory()
+    try:
+        async with session.begin():
+            result = await session.execute(
+                select(AppUser.id, AppUser.utc_offset_minutes, Task)
+                .join(Task, Task.user_id == AppUser.id)
+                .where(
+                    AppUser.telegram_id == telegram_id,
+                    AppUser.is_deleted.is_(False),
+                    Task.id == task_id,
+                    Task.deleted_at.is_(None),
+                )
+                .with_for_update(of=Task)
+            )
+            row = result.first()
+            if row is None:
+                return None
+
+            user_id, utc_offset_minutes, task = row
+            if task.user_id != user_id:
+                return None
+
+            if completed and task.status != "completed":
+                task.status = "completed"
+                task.completed_date = (
+                    datetime.now(timezone.utc)
+                    + timedelta(minutes=utc_offset_minutes)
+                ).date()
+            elif not completed and task.status != "pending":
+                task.status = "pending"
+                task.completed_date = None
+
+        logger.info(
+            "Set task %s completed=%s for Telegram user %s",
+            task_id,
+            completed,
+            telegram_id,
+        )
+        return completed
+    except Exception:
+        logger.exception(
+            "Failed to update task %s for Telegram user %s",
+            task_id,
+            telegram_id,
+        )
+        raise
+    finally:
+        await session.close()
+
+
+async def soft_delete_task_for_user(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    telegram_id: int,
+    task_id: int,
+) -> bool:
+    """Soft-delete an active task owned by the Telegram user."""
+
+    session = session_factory()
+    try:
+        async with session.begin():
+            result = await session.execute(
+                select(Task)
+                .join(AppUser, AppUser.id == Task.user_id)
+                .where(
+                    AppUser.telegram_id == telegram_id,
+                    AppUser.is_deleted.is_(False),
+                    Task.id == task_id,
+                    Task.deleted_at.is_(None),
+                )
+                .with_for_update(of=Task)
+            )
+            task = result.scalar_one_or_none()
+            if task is None:
+                return False
+            task.deleted_at = datetime.now(timezone.utc)
+
+        logger.info("Soft-deleted task %s for Telegram user %s", task_id, telegram_id)
+        return True
+    except Exception:
+        logger.exception(
+            "Failed to soft-delete task %s for Telegram user %s",
+            task_id,
+            telegram_id,
+        )
+        raise
+    finally:
+        await session.close()

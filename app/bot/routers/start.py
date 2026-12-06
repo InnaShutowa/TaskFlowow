@@ -45,6 +45,8 @@ from app.services.tasks import (
     InvalidTaskTitleError,
     create_task_for_user,
     get_today_tasks_for_category,
+    set_task_completed_for_user,
+    soft_delete_task_for_user,
 )
 
 
@@ -767,7 +769,11 @@ async def show_today_category_tasks(
             task_text = f"<b>{task.title}</b> - {task.description}"
         status_button = InlineKeyboardButton(
             text="❌" if task.status == "completed" else "✅",
-            callback_data=f"task_toggle:{task.id}",
+            callback_data=(
+                f"task_reopen:{task.id}"
+                if task.status == "completed"
+                else f"task_complete:{task.id}"
+            ),
         )
         delete_button = InlineKeyboardButton(
             text="🗑️",
@@ -781,6 +787,139 @@ async def show_today_category_tasks(
                 inline_keyboard=[[status_button, delete_button]]
             ),
         )
+
+
+def _parse_task_callback_id(callback: CallbackQuery) -> int | None:
+    try:
+        raw_task_id = (callback.data or "").split(":", 1)[1]
+        task_id = int(raw_task_id)
+    except (IndexError, ValueError):
+        return None
+    return task_id if task_id > 0 else None
+
+
+async def _change_task_completion(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    completed: bool,
+) -> None:
+    task_id = _parse_task_callback_id(callback)
+    if task_id is None:
+        await callback.answer("Задача не найдена.", show_alert=True)
+        return
+
+    try:
+        current_completed = await set_task_completed_for_user(
+            session_factory,
+            telegram_id=callback.from_user.id,
+            task_id=task_id,
+            completed=completed,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to change completion for task %s and Telegram user %s",
+            task_id,
+            callback.from_user.id,
+        )
+        await callback.answer("Не удалось обновить задачу.", show_alert=True)
+        return
+
+    if current_completed is None:
+        await callback.answer("Задача уже недоступна.", show_alert=True)
+        return
+
+    if callback.message is not None:
+        status_button = InlineKeyboardButton(
+            text="❌" if current_completed else "✅",
+            callback_data=(
+                f"task_reopen:{task_id}"
+                if current_completed
+                else f"task_complete:{task_id}"
+            ),
+        )
+        delete_button = InlineKeyboardButton(
+            text="🗑️",
+            callback_data=f"task_delete:{task_id}",
+        )
+        try:
+            await callback.bot.edit_message_reply_markup(
+                chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[status_button, delete_button]]
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "Failed to update task %s buttons for Telegram user %s",
+                task_id,
+                callback.from_user.id,
+            )
+
+    await _safe_answer_callback(
+        callback,
+        "Задача отмечена выполненной." if current_completed else "Задача снова активна.",
+    )
+
+
+@router.callback_query(F.data.startswith("task_complete:"))
+async def mark_task_completed(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _change_task_completion(callback, session_factory, completed=True)
+
+
+@router.callback_query(F.data.startswith("task_reopen:"))
+async def reopen_task(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _change_task_completion(callback, session_factory, completed=False)
+
+
+@router.callback_query(F.data.startswith("task_delete:"))
+async def delete_task_from_message(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    task_id = _parse_task_callback_id(callback)
+    if task_id is None:
+        await callback.answer("Задача не найдена.", show_alert=True)
+        return
+
+    try:
+        deleted = await soft_delete_task_for_user(
+            session_factory,
+            telegram_id=callback.from_user.id,
+            task_id=task_id,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to delete task %s for Telegram user %s",
+            task_id,
+            callback.from_user.id,
+        )
+        await callback.answer("Не удалось удалить задачу.", show_alert=True)
+        return
+
+    if not deleted:
+        await callback.answer("Задача уже недоступна.", show_alert=True)
+        return
+
+    await _safe_answer_callback(callback, "Задача удалена")
+    if callback.message is not None:
+        message_id = callback.message.message_id
+        chat_id = callback.message.chat.id
+        deleted_message = await _safe_delete_message(
+            callback.bot,
+            chat_id=chat_id,
+            message_id=message_id,
+            description="soft-deleted task message",
+        )
+        if deleted_message:
+            _forget_navigation_message(chat_id, message_id)
 
 
 @router.message(F.text == "Удалить категорию", StateFilter(None))
