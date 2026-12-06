@@ -6,6 +6,7 @@ from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -22,7 +23,12 @@ from app.bot.keyboards import (
     main_menu_reply_keyboard,
     start_keyboard,
 )
+from app.bot.states import CategoryCreation
 from app.services.categories import (
+    ActiveUserNotFoundError,
+    CategoryAlreadyExistsError,
+    InvalidCategoryNameError,
+    create_category_for_user,
     get_active_categories_for_user,
     get_active_category_for_user,
 )
@@ -189,7 +195,10 @@ async def _load_categories_safely(
 async def handle_start(
     message: Message,
     session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
 ) -> None:
+    await state.clear()
+    _active_add_dialog_chats.discard(message.chat.id)
     telegram_user = message.from_user
     first_name = telegram_user.first_name if telegram_user else ""
     registered = False
@@ -240,7 +249,8 @@ async def handle_start(
 
 
 @router.message(F.text == "В главное меню")
-async def show_main_menu(message: Message) -> None:
+async def show_main_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
     main_menu_text = Text(Bold("Что будем делать?"), "💜")
     try:
         await asyncio.gather(
@@ -261,7 +271,8 @@ async def show_main_menu(message: Message) -> None:
 
 
 @router.message(F.text == "Добавить категорию")
-async def ask_category_name(message: Message) -> None:
+async def ask_category_name(message: Message, state: FSMContext) -> None:
+    await state.set_state(CategoryCreation.waiting_for_name)
     _track_dialog_user_message(message)
     _active_add_dialog_chats.add(message.chat.id)
     await _send_navigation_message(
@@ -273,7 +284,8 @@ async def ask_category_name(message: Message) -> None:
 
 
 @router.message(F.text.in_({"Добавить задачу", "Добавить задачку"}))
-async def ask_task_name(message: Message) -> None:
+async def ask_task_name(message: Message, state: FSMContext) -> None:
+    await state.clear()
     _track_dialog_user_message(message)
     _active_add_dialog_chats.add(message.chat.id)
     await _send_navigation_message(
@@ -282,6 +294,83 @@ async def ask_task_name(message: Message) -> None:
         text="Укажи название задачи💜",
         reply_markup=main_menu_reply_keyboard(),
     )
+
+@router.message(CategoryCreation.waiting_for_name)
+async def create_category_from_message(
+    message: Message,
+    state: FSMContext,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    telegram_id = message.from_user.id if message.from_user else None
+    try:
+        if telegram_id is None:
+            logger.error("Cannot create a category without Telegram user information")
+            await _send_navigation_message(
+                message.bot,
+                chat_id=message.chat.id,
+                text="Не удалось определить пользователя. Отправь /start.",
+                reply_markup=main_menu_reply_keyboard(),
+            )
+            return
+        if message.text is None:
+            await _send_navigation_message(
+                message.bot,
+                chat_id=message.chat.id,
+                text="Отправь название категории текстовым сообщением💜",
+                reply_markup=main_menu_reply_keyboard(),
+            )
+            return
+
+        await create_category_for_user(
+            session_factory,
+            telegram_id=telegram_id,
+            name=message.text,
+        )
+    except CategoryAlreadyExistsError:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Такая категория уже существует",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+    except InvalidCategoryNameError:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Название категории не может быть пустым.",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+    except ActiveUserNotFoundError:
+        logger.warning(
+            "Cannot create a category for inactive or missing Telegram user %s",
+            telegram_id,
+        )
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Не удалось найти активного пользователя. Отправь /start.",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+    except Exception:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Не удалось создать категорию. Попробуй ещё раз.",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+    else:
+        await state.clear()
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Категория успешно создана",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+        main_menu_message = await message.answer(
+            **Text(Bold("Что будем делать?"), "💜").as_kwargs(),
+            reply_markup=start_keyboard(main_menu=True),
+        )
+        _track_navigation_message(main_menu_message)
 
 
 @router.callback_query(F.data.in_({"categories", "categories:main"}))
