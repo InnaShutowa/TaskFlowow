@@ -59,6 +59,7 @@ def category_actions_reply_keyboard(*, is_system: bool) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             actions,
+            [KeyboardButton(text="Посмотреть задачки на сегодня")],
             [KeyboardButton(text="В главное меню")],
         ],
         resize_keyboard=True,

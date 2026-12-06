@@ -106,3 +106,58 @@ async def create_task_for_user(
         raise
     finally:
         await session.close()
+
+
+async def get_today_tasks_for_category(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    telegram_id: int,
+    category_id: int,
+) -> list[Task]:
+    """Return active tasks planned for the user's local date in an owned category."""
+
+    session = session_factory()
+    try:
+        user_row = (
+            await session.execute(
+                select(AppUser.id, AppUser.utc_offset_minutes)
+                .join(Category, Category.user_id == AppUser.id)
+                .where(
+                    AppUser.telegram_id == telegram_id,
+                    AppUser.is_deleted.is_(False),
+                    Category.id == category_id,
+                    Category.deleted_at.is_(None),
+                )
+            )
+        ).first()
+        if user_row is None:
+            raise ActiveTaskCategoryNotFoundError(
+                f"No active category {category_id} for Telegram ID {telegram_id}"
+            )
+
+        user_id, utc_offset_minutes = user_row
+        local_today = (
+            datetime.now(timezone.utc) + timedelta(minutes=utc_offset_minutes)
+        ).date()
+        result = await session.scalars(
+            select(Task)
+            .where(
+                Task.user_id == user_id,
+                Task.category_id == category_id,
+                Task.planned_date == local_today,
+                Task.deleted_at.is_(None),
+            )
+            .order_by(Task.id)
+        )
+        return list(result.all())
+    except ActiveTaskCategoryNotFoundError:
+        raise
+    except Exception:
+        logger.exception(
+            "Failed to load today's tasks for category %s and Telegram user %s",
+            category_id,
+            telegram_id,
+        )
+        raise
+    finally:
+        await session.close()

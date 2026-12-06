@@ -44,6 +44,7 @@ from app.services.tasks import (
     ActiveTaskUserNotFoundError,
     InvalidTaskTitleError,
     create_task_for_user,
+    get_today_tasks_for_category,
 )
 
 
@@ -705,6 +706,81 @@ async def show_category_actions(
         reply_markup=category_actions_reply_keyboard(is_system=category.is_system),
     )
     _selected_category_ids[(chat_id, callback.from_user.id)] = category.id
+
+
+@router.message(
+    F.text == "Посмотреть задачки на сегодня",
+    StateFilter(None),
+)
+async def show_today_category_tasks(
+    message: Message,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    telegram_id = message.from_user.id if message.from_user else None
+    category_id = (
+        _selected_category_ids.get((message.chat.id, telegram_id))
+        if telegram_id is not None
+        else None
+    )
+    if telegram_id is None or category_id is None:
+        await message.answer("Сначала выбери категорию.")
+        return
+
+    try:
+        tasks = await get_today_tasks_for_category(
+            session_factory,
+            telegram_id=telegram_id,
+            category_id=category_id,
+        )
+    except ActiveTaskCategoryNotFoundError:
+        logger.warning(
+            "Cannot load tasks for unavailable category %s and Telegram user %s",
+            category_id,
+            telegram_id,
+        )
+        await message.answer("Категория недоступна. Открой её снова из списка.")
+        return
+    except Exception:
+        logger.exception(
+            "Failed to load tasks for category %s and Telegram user %s",
+            category_id,
+            telegram_id,
+        )
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Не удалось загрузить задачи. Попробуй ещё раз.",
+        )
+        return
+
+    if not tasks:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="На сегодня в этой категории задач нет.",
+        )
+        return
+
+    for task in tasks:
+        task_text = f"<b>{task.title}</b>"
+        if task.description:
+            task_text = f"<b>{task.title}</b> - {task.description}"
+        status_button = InlineKeyboardButton(
+            text="❌" if task.status == "completed" else "✅",
+            callback_data=f"task_toggle:{task.id}",
+        )
+        delete_button = InlineKeyboardButton(
+            text="🗑️",
+            callback_data=f"task_delete:{task.id}",
+        )
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text=task_text,
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[status_button, delete_button]]
+            ),
+        )
 
 
 @router.message(F.text == "Удалить категорию", StateFilter(None))
