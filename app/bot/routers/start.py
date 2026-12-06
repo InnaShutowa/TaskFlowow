@@ -5,7 +5,7 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -23,8 +23,9 @@ from app.bot.keyboards import (
     main_menu_reply_keyboard,
     remove_reply_keyboard,
     start_keyboard,
+    task_description_reply_keyboard,
 )
-from app.bot.states import CategoryCreation
+from app.bot.states import CategoryCreation, TaskCreation
 from app.services.categories import (
     ActiveUserNotFoundError,
     CategoryAlreadyExistsError,
@@ -38,6 +39,12 @@ from app.services.categories import (
     resolve_category_with_tasks,
 )
 from app.services.users import register_user
+from app.services.tasks import (
+    ActiveTaskCategoryNotFoundError,
+    ActiveTaskUserNotFoundError,
+    InvalidTaskTitleError,
+    create_task_for_user,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -153,7 +160,6 @@ async def _send_main_menu(
     notice: str | None = None,
 ) -> None:
     menu_text = Text(Bold("Что будем делать?"), "💜")
-    # removal_message = None
     if notice:
         await _send_navigation_message(
             bot,
@@ -161,13 +167,6 @@ async def _send_main_menu(
             text=notice,
             reply_markup=remove_reply_keyboard(),
         )
-    # else:
-    #     removal_message = await bot.send_message(
-    #         chat_id=chat_id,
-    #         **menu_text.as_kwargs(),
-    #         reply_markup=remove_reply_keyboard(),
-    #     )
-    #     _track_navigation_message(removal_message)
 
     message = await bot.send_message(
         chat_id=chat_id,
@@ -175,15 +174,6 @@ async def _send_main_menu(
         reply_markup=start_keyboard(main_menu=True),
     )
     _track_navigation_message(message)
-    # if removal_message is not None:
-    #     deleted = await _safe_delete_message(
-    #         bot,
-    #         chat_id=chat_id,
-    #         message_id=removal_message.message_id,
-    #         description="temporary reply-keyboard removal message",
-    #     )
-    #     if deleted:
-    #         _forget_navigation_message(chat_id, removal_message.message_id)
 
 
 async def _complete_dialog(
@@ -354,7 +344,7 @@ async def show_main_menu(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(F.text == "Добавить категорию")
+@router.message(F.text == "Добавить категорию", StateFilter(None))
 async def ask_category_name(message: Message, state: FSMContext) -> None:
     await state.set_state(CategoryCreation.waiting_for_name)
     _track_dialog_user_message(message)
@@ -367,17 +357,158 @@ async def ask_category_name(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(F.text.in_({"Добавить задачу", "Добавить задачку"}))
+@router.message(
+    F.text.in_({"Добавить задачу", "Добавить задачку"}), StateFilter(None)
+)
 async def ask_task_name(message: Message, state: FSMContext) -> None:
+    telegram_id = message.from_user.id if message.from_user else None
+    category_id = (
+        _selected_category_ids.get((message.chat.id, telegram_id))
+        if telegram_id is not None
+        else None
+    )
+    if category_id is None:
+        await message.answer("Сначала выбери категорию для задачи.")
+        return
+
     await state.clear()
     _track_dialog_user_message(message)
     _active_add_dialog_chats.add(message.chat.id)
+    await state.update_data(category_id=category_id)
+    await state.set_state(TaskCreation.waiting_for_title)
     await _send_navigation_message(
         message.bot,
         chat_id=message.chat.id,
         text="Укажи название задачи💜",
         reply_markup=main_menu_reply_keyboard(),
     )
+
+
+@router.message(TaskCreation.waiting_for_title)
+async def receive_task_title(message: Message, state: FSMContext) -> None:
+    title = message.text.strip() if message.text else ""
+    if not title:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Название задачи не может быть пустым. Укажи название задачи💜",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+        return
+
+    await state.update_data(title=title, description=None)
+    await state.set_state(TaskCreation.waiting_for_description)
+    await _send_navigation_message(
+        message.bot,
+        chat_id=message.chat.id,
+        text="Хочешь добавить описание?💜",
+        reply_markup=task_description_reply_keyboard(),
+    )
+
+
+@router.message(TaskCreation.waiting_for_description, F.text == "Создать без описания")
+async def create_task_from_dialog(
+    message: Message,
+    state: FSMContext,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    telegram_id = message.from_user.id if message.from_user else None
+    dialog_data = await state.get_data()
+    title = dialog_data.get("title")
+    category_id = dialog_data.get("category_id")
+    description = dialog_data.get("description")
+
+    if telegram_id is None or not isinstance(category_id, int) or not title:
+        logger.error("Task creation state is incomplete for chat %s", message.chat.id)
+        await _complete_dialog(
+            message.bot,
+            chat_id=message.chat.id,
+            user_id=telegram_id,
+            state=state,
+            additional_user_message_ids=(message.message_id,),
+            notice="Не удалось создать задачу. Начни добавление заново.",
+        )
+        return
+
+    try:
+        await create_task_for_user(
+            session_factory,
+            telegram_id=telegram_id,
+            category_id=category_id,
+            title=title,
+            description=description,
+        )
+    except InvalidTaskTitleError:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Название задачи не может быть пустым.",
+            reply_markup=task_description_reply_keyboard(),
+        )
+    except ActiveTaskCategoryNotFoundError:
+        logger.warning(
+            "Cannot create a task in inactive or unavailable category %s for Telegram user %s",
+            category_id,
+            telegram_id,
+        )
+        await _complete_dialog(
+            message.bot,
+            chat_id=message.chat.id,
+            user_id=telegram_id,
+            state=state,
+            additional_user_message_ids=(message.message_id,),
+            notice="Категория недоступна. Выбери её снова и повтори добавление задачи.",
+        )
+    except ActiveTaskUserNotFoundError:
+        logger.warning("Cannot create a task for inactive Telegram user %s", telegram_id)
+        await _complete_dialog(
+            message.bot,
+            chat_id=message.chat.id,
+            user_id=telegram_id,
+            state=state,
+            additional_user_message_ids=(message.message_id,),
+            notice="Не удалось найти пользователя. Отправь /start.",
+        )
+    except Exception:
+        logger.exception(
+            "Failed to create a task for Telegram user %s in category %s",
+            telegram_id,
+            category_id,
+        )
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Не удалось создать задачу. Нажми «Создать», чтобы повторить.",
+            reply_markup=task_description_reply_keyboard(),
+        )
+    else:
+        await _complete_dialog(
+            message.bot,
+            chat_id=message.chat.id,
+            user_id=telegram_id,
+            state=state,
+            additional_user_message_ids=(message.message_id,),
+            notice="Задача успешно создана",
+        )
+
+
+@router.message(TaskCreation.waiting_for_description)
+async def receive_task_description(
+    message: Message,
+    state: FSMContext,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    if message.text is None:
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="Отправь описание текстом или нажми «Создать».",
+            reply_markup=task_description_reply_keyboard(),
+        )
+        return
+
+    await state.update_data(description=message.text)
+    await create_task_from_dialog(message, state, session_factory)
 
 @router.message(CategoryCreation.waiting_for_name)
 async def create_category_from_message(
@@ -576,7 +707,7 @@ async def show_category_actions(
     _selected_category_ids[(chat_id, callback.from_user.id)] = category.id
 
 
-@router.message(F.text == "Удалить категорию")
+@router.message(F.text == "Удалить категорию", StateFilter(None))
 async def request_category_deletion(
     message: Message,
     session_factory: async_sessionmaker[AsyncSession],

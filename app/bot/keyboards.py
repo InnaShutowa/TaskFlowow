@@ -40,6 +40,18 @@ def main_menu_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def task_description_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="Создать без описания"),
+                KeyboardButton(text="В главное меню"),
+            ]
+        ],
+        resize_keyboard=True,
+    )
+
+
 def category_actions_reply_keyboard(*, is_system: bool) -> ReplyKeyboardMarkup:
     actions = [KeyboardButton(text="Добавить задачку")]
     if not is_system:
