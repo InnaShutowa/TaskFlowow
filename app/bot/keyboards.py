@@ -5,6 +5,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
 
 
@@ -40,10 +41,17 @@ def main_menu_reply_keyboard() -> ReplyKeyboardMarkup:
 
 
 def category_actions_reply_keyboard(*, is_system: bool) -> ReplyKeyboardMarkup:
-    buttons = [KeyboardButton(text="Добавить задачку")]
+    actions = [KeyboardButton(text="Добавить задачку")]
     if not is_system:
-        buttons.append(KeyboardButton(text="Удалить категорию"))
+        actions.append(KeyboardButton(text="Удалить категорию"))
     return ReplyKeyboardMarkup(
-        keyboard=[buttons, [KeyboardButton(text="В главное меню")]],
+        keyboard=[
+            actions,
+            [KeyboardButton(text="В главное меню")],
+        ],
         resize_keyboard=True,
     )
+
+
+def remove_reply_keyboard() -> ReplyKeyboardRemove:
+    return ReplyKeyboardRemove()

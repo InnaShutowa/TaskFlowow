@@ -21,16 +21,21 @@ from app.bot.keyboards import (
     add_category_reply_keyboard,
     category_actions_reply_keyboard,
     main_menu_reply_keyboard,
+    remove_reply_keyboard,
     start_keyboard,
 )
 from app.bot.states import CategoryCreation
 from app.services.categories import (
     ActiveUserNotFoundError,
     CategoryAlreadyExistsError,
+    CategoryDeletionResult,
     InvalidCategoryNameError,
+    SystemCategoryNotFoundError,
     create_category_for_user,
+    delete_category_if_empty,
     get_active_categories_for_user,
     get_active_category_for_user,
+    resolve_category_with_tasks,
 )
 from app.services.users import register_user
 
@@ -41,6 +46,7 @@ _navigation_message_ids: dict[int, set[int]] = {}
 _category_list_prompt_message_ids: dict[int, set[int]] = {}
 _dialog_user_message_ids: dict[int, set[int]] = {}
 _active_add_dialog_chats: set[int] = set()
+_selected_category_ids: dict[tuple[int, int], int] = {}
 
 
 async def _safe_delete_message(
@@ -61,6 +67,18 @@ async def _safe_delete_message(
         )
         return False
     return True
+
+
+async def _safe_answer_callback(
+    callback: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except Exception:
+        logger.exception("Failed to answer callback query %s", callback.id)
 
 
 def _track_navigation_message(message: Message) -> None:
@@ -86,7 +104,11 @@ class AddDialogMessageTrackingMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        if isinstance(event, Message) and event.chat.id in _active_add_dialog_chats:
+        if (
+            isinstance(event, Message)
+            and event.chat.id in _active_add_dialog_chats
+            and not (event.text or "").startswith("/start")
+        ):
             _track_dialog_user_message(event)
         return await handler(event, data)
 
@@ -122,6 +144,79 @@ async def _send_navigation_message(
     )
     _track_navigation_message(message)
     return message
+
+
+async def _send_main_menu(
+    bot: Bot,
+    chat_id: int,
+    *,
+    notice: str | None = None,
+) -> None:
+    menu_text = Text(Bold("Что будем делать?"), "💜")
+    # removal_message = None
+    if notice:
+        await _send_navigation_message(
+            bot,
+            chat_id=chat_id,
+            text=notice,
+            reply_markup=remove_reply_keyboard(),
+        )
+    # else:
+    #     removal_message = await bot.send_message(
+    #         chat_id=chat_id,
+    #         **menu_text.as_kwargs(),
+    #         reply_markup=remove_reply_keyboard(),
+    #     )
+    #     _track_navigation_message(removal_message)
+
+    message = await bot.send_message(
+        chat_id=chat_id,
+        **menu_text.as_kwargs(),
+        reply_markup=start_keyboard(main_menu=True),
+    )
+    _track_navigation_message(message)
+    # if removal_message is not None:
+    #     deleted = await _safe_delete_message(
+    #         bot,
+    #         chat_id=chat_id,
+    #         message_id=removal_message.message_id,
+    #         description="temporary reply-keyboard removal message",
+    #     )
+    #     if deleted:
+    #         _forget_navigation_message(chat_id, removal_message.message_id)
+
+
+async def _complete_dialog(
+    bot: Bot,
+    *,
+    chat_id: int,
+    user_id: int | None,
+    state: FSMContext | None = None,
+    additional_user_message_ids: tuple[int, ...] = (),
+    notice: str | None = None,
+) -> None:
+    if state is not None:
+        try:
+            await state.clear()
+        except Exception:
+            logger.exception("Failed to clear FSM state for chat %s", chat_id)
+    try:
+        await asyncio.gather(
+            _delete_dialog_user_messages(
+                bot,
+                chat_id,
+                additional_message_ids=additional_user_message_ids,
+            ),
+            _delete_navigation_messages(bot, chat_id),
+        )
+    except Exception:
+        logger.exception("Failed to clean completed dialog in chat %s", chat_id)
+    finally:
+        _active_add_dialog_chats.discard(chat_id)
+        if user_id is not None:
+            _selected_category_ids.pop((chat_id, user_id), None)
+
+    await _send_main_menu(bot, chat_id, notice=notice)
 
 
 async def _delete_navigation_messages(
@@ -250,24 +345,13 @@ async def handle_start(
 
 @router.message(F.text == "В главное меню")
 async def show_main_menu(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    main_menu_text = Text(Bold("Что будем делать?"), "💜")
-    try:
-        await asyncio.gather(
-            _delete_dialog_user_messages(
-                message.bot,
-                message.chat.id,
-                additional_message_ids=(message.message_id,),
-            ),
-            _delete_navigation_messages(message.bot, message.chat.id),
-        )
-    finally:
-        _active_add_dialog_chats.discard(message.chat.id)
-        response = await message.answer(
-            **main_menu_text.as_kwargs(),
-            reply_markup=start_keyboard(main_menu=True),
-        )
-        _track_navigation_message(response)
+    await _complete_dialog(
+        message.bot,
+        chat_id=message.chat.id,
+        user_id=message.from_user.id if message.from_user else None,
+        state=state,
+        additional_user_message_ids=(message.message_id,),
+    )
 
 
 @router.message(F.text == "Добавить категорию")
@@ -359,18 +443,14 @@ async def create_category_from_message(
             reply_markup=main_menu_reply_keyboard(),
         )
     else:
-        await state.clear()
-        await _send_navigation_message(
+        await _complete_dialog(
             message.bot,
             chat_id=message.chat.id,
-            text="Категория успешно создана",
-            reply_markup=main_menu_reply_keyboard(),
+            user_id=telegram_id,
+            state=state,
+            additional_user_message_ids=(message.message_id,),
+            notice="Операция успешна, категория создана",
         )
-        main_menu_message = await message.answer(
-            **Text(Bold("Что будем делать?"), "💜").as_kwargs(),
-            reply_markup=start_keyboard(main_menu=True),
-        )
-        _track_navigation_message(main_menu_message)
 
 
 @router.callback_query(F.data.in_({"categories", "categories:main"}))
@@ -492,4 +572,164 @@ async def show_category_actions(
         chat_id=chat_id,
         text=f"Категория: {category.name}",
         reply_markup=category_actions_reply_keyboard(is_system=category.is_system),
+    )
+    _selected_category_ids[(chat_id, callback.from_user.id)] = category.id
+
+
+@router.message(F.text == "Удалить категорию")
+async def request_category_deletion(
+    message: Message,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+) -> None:
+    telegram_id = message.from_user.id if message.from_user else None
+    category_id = (
+        _selected_category_ids.get((message.chat.id, telegram_id))
+        if telegram_id is not None
+        else None
+    )
+    if telegram_id is None or category_id is None:
+        await message.answer("Категория уже недоступна. Открой её снова из списка.")
+        return
+
+    try:
+        result = await delete_category_if_empty(
+            session_factory,
+            telegram_id=telegram_id,
+            category_id=category_id,
+        )
+    except Exception:
+        logger.exception(
+            "Category deletion check failed for category %s and Telegram user %s",
+            category_id,
+            telegram_id,
+        )
+        await message.answer("Не удалось удалить категорию. Попробуй ещё раз.")
+        return
+
+    if result is CategoryDeletionResult.HAS_ACTIVE_TASKS:
+        _track_dialog_user_message(message)
+        _active_add_dialog_chats.add(message.chat.id)
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text='Перенести в категорию "Другое"',
+                        callback_data=f"category_delete:move:{category_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="Удалить без возможности восстановления",
+                        callback_data=f"category_delete:delete:{category_id}",
+                    )
+                ],
+            ]
+        )
+        await _send_navigation_message(
+            message.bot,
+            chat_id=message.chat.id,
+            text="К данной категории привязаны задачи! Что будем делать?",
+            reply_markup=keyboard,
+        )
+        return
+
+    if result is CategoryDeletionResult.DELETED:
+        notice = "Операция успешна, категория удалена"
+    else:
+        notice = "Категория уже недоступна. Открой список категорий снова."
+    await _complete_dialog(
+        message.bot,
+        chat_id=message.chat.id,
+        user_id=telegram_id,
+        state=state,
+        additional_user_message_ids=(message.message_id,),
+        notice=notice,
+    )
+
+
+async def _handle_category_deletion_choice(
+    callback: CallbackQuery,
+    *,
+    action: str,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+) -> None:
+    try:
+        _, _, raw_category_id = (callback.data or "").split(":", 2)
+        category_id = int(raw_category_id)
+        if category_id <= 0:
+            raise ValueError
+    except ValueError:
+        await callback.answer("Категория не найдена.", show_alert=True)
+        return
+
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
+    try:
+        result = await resolve_category_with_tasks(
+            session_factory,
+            telegram_id=callback.from_user.id,
+            category_id=category_id,
+            action=action,
+        )
+    except SystemCategoryNotFoundError:
+        logger.exception(
+            "System category unavailable for category %s and Telegram user %s",
+            category_id,
+            callback.from_user.id,
+        )
+        await callback.answer(
+            "Не удалось найти категорию «Другое». Изменения не сохранены.",
+            show_alert=True,
+        )
+        return
+    except Exception:
+        logger.exception(
+            "Category deletion action %s failed for category %s and Telegram user %s",
+            action,
+            category_id,
+            callback.from_user.id,
+        )
+        await callback.answer(
+            "Не удалось выполнить действие. Попробуй ещё раз.",
+            show_alert=True,
+        )
+        return
+
+    if result is CategoryDeletionResult.DELETED:
+        await _safe_answer_callback(callback, "Операция успешна, категория удалена")
+    else:
+        await _safe_answer_callback(
+            callback,
+            "Категория уже удалена или недоступна.", show_alert=True
+        )
+    if callback.message is not None:
+        _track_navigation_message(callback.message)
+    await _complete_dialog(
+        callback.bot,
+        chat_id=chat_id,
+        user_id=callback.from_user.id,
+        state=state,
+    )
+
+
+@router.callback_query(F.data.startswith("category_delete:move:"))
+async def move_tasks_and_delete_category(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+) -> None:
+    await _handle_category_deletion_choice(
+        callback, action="move", session_factory=session_factory, state=state
+    )
+
+
+@router.callback_query(F.data.startswith("category_delete:delete:"))
+async def delete_tasks_and_category(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+    state: FSMContext,
+) -> None:
+    await _handle_category_deletion_choice(
+        callback, action="delete", session_factory=session_factory, state=state
     )
