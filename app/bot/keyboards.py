@@ -1,0 +1,42 @@
+"""Telegram inline and reply keyboards."""
+
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
+
+
+def start_keyboard(*, main_menu: bool = False) -> InlineKeyboardMarkup:
+    categories_callback_data = "categories:main" if main_menu else "categories"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Категории",
+                    callback_data=categories_callback_data,
+                ),
+                InlineKeyboardButton(text="Задачи", callback_data="tasks"),
+            ]
+        ]
+    )
+
+
+def add_category_reply_keyboard() -> ReplyKeyboardMarkup:
+    buttons = [KeyboardButton(text="Добавить категорию"),
+               KeyboardButton(text="В главное меню")]
+    return ReplyKeyboardMarkup(
+        keyboard=[buttons],
+        resize_keyboard=True,
+    )
+
+
+def category_actions_reply_keyboard(*, is_system: bool) -> ReplyKeyboardMarkup:
+    buttons = [KeyboardButton(text="Добавить задачку")]
+    if not is_system:
+        buttons.append(KeyboardButton(text="Удалить категорию"))
+    return ReplyKeyboardMarkup(
+        keyboard=[buttons, [KeyboardButton(text="В главное меню")]],
+        resize_keyboard=True,
+    )
