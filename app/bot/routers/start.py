@@ -1,7 +1,9 @@
 """Telegram /start command handler."""
 
 import asyncio
+from html import escape
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, F, Router
@@ -45,6 +47,7 @@ from app.services.tasks import (
     InvalidTaskTitleError,
     create_task_for_user,
     get_today_tasks_for_category,
+    get_dashboard_tasks_for_user,
     set_task_completed_for_user,
     soft_delete_task_for_user,
 )
@@ -57,6 +60,21 @@ _category_list_prompt_message_ids: dict[int, set[int]] = {}
 _dialog_user_message_ids: dict[int, set[int]] = {}
 _active_add_dialog_chats: set[int] = set()
 _selected_category_ids: dict[tuple[int, int], int] = {}
+_BUTTON_TEXTS = frozenset(
+    {
+        "В главное меню",
+        "Добавить категорию",
+        "Добавить задачу",
+        "Добавить задачку",
+        "Посмотреть задачки на сегодня",
+        "Удалить категорию",
+        "Создать",
+        "Создать без описания",
+    }
+)
+_BUTTON_DEBOUNCE_SECONDS = 2.0
+_button_action_locks: dict[tuple[int, int, str], asyncio.Lock] = {}
+_button_action_expirations: dict[tuple[int, int, str], float] = {}
 
 
 async def _safe_delete_message(
@@ -105,8 +123,8 @@ def _track_dialog_user_message(message: Message) -> None:
     _dialog_user_message_ids.setdefault(message.chat.id, set()).add(message.message_id)
 
 
-class AddDialogMessageTrackingMiddleware(BaseMiddleware):
-    """Record user messages in add dialogs without consuming their updates."""
+class ButtonActionDeduplicationMiddleware(BaseMiddleware):
+    """Serialize and briefly deduplicate repeated Telegram button actions."""
 
     async def __call__(
         self,
@@ -114,16 +132,64 @@ class AddDialogMessageTrackingMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
-        if (
-            isinstance(event, Message)
-            and event.chat.id in _active_add_dialog_chats
-            and not (event.text or "").startswith("/start")
-        ):
-            _track_dialog_user_message(event)
-        return await handler(event, data)
+        key = self._key_for_event(event)
+        if isinstance(event, Message):
+            if (
+                event.chat.id in _active_add_dialog_chats
+                and not (event.text or "").startswith("/start")
+            ):
+                _track_dialog_user_message(event)
+        if key is None:
+            return await handler(event, data)
+
+        now = time.monotonic()
+        for expired_key, expiry in tuple(_button_action_expirations.items()):
+            if expiry <= now:
+                _button_action_expirations.pop(expired_key, None)
+                old_lock = _button_action_locks.get(expired_key)
+                if old_lock is not None and not old_lock.locked():
+                    _button_action_locks.pop(expired_key, None)
+
+        lock = _button_action_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if _button_action_expirations.get(key, 0) > time.monotonic():
+                _button_action_expirations[key] = (
+                    time.monotonic() + _BUTTON_DEBOUNCE_SECONDS
+                )
+                if isinstance(event, CallbackQuery):
+                    await _safe_answer_callback(event)
+                logger.debug("Skipped repeated button action %s", key[2])
+                return None
+
+            _button_action_expirations[key] = float("inf")
+            try:
+                result = await handler(event, data)
+            except Exception:
+                _button_action_expirations.pop(key, None)
+                raise
+            _button_action_expirations[key] = time.monotonic() + _BUTTON_DEBOUNCE_SECONDS
+            return result
+
+    @staticmethod
+    def _key_for_event(event: TelegramObject) -> tuple[int, int, str] | None:
+        if isinstance(event, Message):
+            if event.from_user is None or event.text not in _BUTTON_TEXTS:
+                return None
+            return event.chat.id, event.from_user.id, f"message:{event.text}"
+        if isinstance(event, CallbackQuery):
+            if event.message is None:
+                return None
+            return (
+                event.message.chat.id,
+                event.from_user.id,
+                f"callback:{event.message.message_id}:{event.data or ''}",
+            )
+        return None
 
 
-router.message.outer_middleware(AddDialogMessageTrackingMiddleware())
+button_action_deduplication = ButtonActionDeduplicationMiddleware()
+router.message.outer_middleware(button_action_deduplication)
+router.callback_query.outer_middleware(button_action_deduplication)
 
 
 def _forget_navigation_message(chat_id: int, message_id: int) -> None:
@@ -277,6 +343,54 @@ async def _load_categories_safely(
     except Exception:
         logger.exception("Failed to load categories for Telegram user %s", telegram_id)
         return None
+
+
+async def _load_dashboard_tasks_safely(
+    session_factory: async_sessionmaker[AsyncSession],
+    telegram_id: int,
+):
+    try:
+        return await get_dashboard_tasks_for_user(
+            session_factory,
+            telegram_id=telegram_id,
+        )
+    except Exception:
+        logger.exception("Failed to load dashboard tasks for Telegram user %s", telegram_id)
+        return None
+
+
+def _format_dashboard_task_messages(
+    groups: list[tuple[Any, list[Any]]],
+    *,
+    max_length: int = 4000,
+) -> list[str]:
+    sections: list[str] = []
+    for category, tasks in groups:
+        ordered_tasks = sorted(
+            tasks,
+            key=lambda task: (task.status != "completed", task.id),
+        )
+        lines = [f"<b>{escape(category.name)}</b>"]
+        for task in ordered_tasks:
+            emoji = "✅" if task.status == "completed" else "🐣"
+            line = f"{emoji} <b>{escape(task.title)}</b>"
+            if task.description:
+                line += f" - {escape(task.description)}"
+            lines.append(line)
+        sections.append("\n".join(lines))
+
+    messages: list[str] = []
+    current = ""
+    for section in sections:
+        candidate = f"{current}\n\n{section}" if current else section
+        if current and len(candidate) > max_length:
+            messages.append(current)
+            current = section
+        else:
+            current = candidate
+    if current:
+        messages.append(current)
+    return messages
 
 
 @router.message(CommandStart())
@@ -648,9 +762,54 @@ async def show_categories(
     _track_category_list_prompt(category_list_prompt)
 
 
-@router.callback_query(F.data == "tasks")
-async def acknowledge_tasks_button(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.in_({"tasks", "tasks:main"}))
+async def show_dashboard_tasks(
+    callback: CallbackQuery,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
     await callback.answer()
+
+    if callback.data == "tasks:main" and callback.message is not None:
+        groups, deleted = await asyncio.gather(
+            _load_dashboard_tasks_safely(session_factory, callback.from_user.id),
+            _safe_delete_message(
+                callback.bot,
+                chat_id=chat_id,
+                message_id=callback.message.message_id,
+                description="message with the main-menu question",
+            ),
+        )
+        if deleted:
+            _forget_navigation_message(chat_id, callback.message.message_id)
+    else:
+        groups = await _load_dashboard_tasks_safely(
+            session_factory,
+            callback.from_user.id,
+        )
+
+    if groups is None:
+        await _send_navigation_message(
+            callback.bot,
+            chat_id=chat_id,
+            text="Не удалось загрузить список задач. Попробуй ещё раз.",
+        )
+        return
+
+    if not groups:
+        await _send_navigation_message(
+            callback.bot,
+            chat_id=chat_id,
+            text="Активных задач нет.",
+        )
+        return
+
+    for text in _format_dashboard_task_messages(groups):
+        await _send_navigation_message(
+            callback.bot,
+            chat_id=chat_id,
+            text=text,
+        )
 
 
 @router.callback_query(F.data.startswith("category:"))
@@ -718,6 +877,7 @@ async def show_today_category_tasks(
     message: Message,
     session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    _track_dialog_user_message(message)
     telegram_id = message.from_user.id if message.from_user else None
     category_id = (
         _selected_category_ids.get((message.chat.id, telegram_id))
@@ -764,9 +924,9 @@ async def show_today_category_tasks(
         return
 
     for task in tasks:
-        task_text = f"<b>{task.title}</b>"
+        task_text = f"{"✅" if task.status == "completed" else ""} <b>{task.title}</b>"
         if task.description:
-            task_text = f"<b>{task.title}</b> - {task.description}"
+            task_text = f"{"✅" if task.status == "completed" else ""} <b>{task.title}</b> - {task.description}"
         status_button = InlineKeyboardButton(
             text="❌" if task.status == "completed" else "✅",
             callback_data=(
@@ -842,10 +1002,18 @@ async def _change_task_completion(
             text="🗑️",
             callback_data=f"task_delete:{task_id}",
         )
+
+        task_text = callback.message.text
+        if current_completed:
+            task_text = f"✅ {task_text}"
+        elif (task_text.find("✅") != -1):
+            task_text = task_text.replace("✅", "", 1).strip()
+
         try:
-            await callback.bot.edit_message_reply_markup(
+            await callback.bot.edit_message_text(
                 chat_id=callback.message.chat.id,
                 message_id=callback.message.message_id,
+                text=task_text,
                 reply_markup=InlineKeyboardMarkup(
                     inline_keyboard=[[status_button, delete_button]]
                 ),

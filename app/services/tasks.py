@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import case, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -119,8 +119,8 @@ async def get_today_tasks_for_category(
     session = session_factory()
     try:
         user_row = (
-            await session.execute(
-                select(AppUser.id, AppUser.utc_offset_minutes)
+            await session.scalar(
+                select(AppUser.id)
                 .join(Category, Category.user_id == AppUser.id)
                 .where(
                     AppUser.telegram_id == telegram_id,
@@ -129,25 +129,21 @@ async def get_today_tasks_for_category(
                     Category.deleted_at.is_(None),
                 )
             )
-        ).first()
+        )
         if user_row is None:
             raise ActiveTaskCategoryNotFoundError(
                 f"No active category {category_id} for Telegram ID {telegram_id}"
             )
 
-        user_id, utc_offset_minutes = user_row
-        local_today = (
-            datetime.now(timezone.utc) + timedelta(minutes=utc_offset_minutes)
-        ).date()
+        user_id = user_row
         result = await session.scalars(
             select(Task)
             .where(
                 Task.user_id == user_id,
                 Task.category_id == category_id,
-                Task.planned_date == local_today,
                 Task.deleted_at.is_(None),
             )
-            .order_by(Task.id)
+            .order_by(Task.completed_date.desc(), Task.id.asc())
         )
         return list(result.all())
     except ActiveTaskCategoryNotFoundError:
@@ -257,6 +253,66 @@ async def soft_delete_task_for_user(
             task_id,
             telegram_id,
         )
+        raise
+    finally:
+        await session.close()
+
+
+async def get_dashboard_tasks_for_user(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    telegram_id: int,
+) -> list[tuple[Category, list[Task]]]:
+    """Return active task groups: completed today first, then all pending tasks."""
+
+    session = session_factory()
+    try:
+        user_row = await session.execute(
+            select(AppUser.id, AppUser.utc_offset_minutes).where(
+                AppUser.telegram_id == telegram_id,
+                AppUser.is_deleted.is_(False),
+            )
+        )
+        user = user_row.first()
+        if user is None:
+            raise ActiveTaskUserNotFoundError(
+                f"No active application user for Telegram ID {telegram_id}"
+            )
+
+        user_id, utc_offset_minutes = user
+        local_today = (
+            datetime.now(timezone.utc) + timedelta(minutes=utc_offset_minutes)
+        ).date()
+        rows = await session.execute(
+            select(Category, Task)
+            .join(Task, Task.category_id == Category.id)
+            .where(
+                Category.user_id == user_id,
+                Category.deleted_at.is_(None),
+                Task.user_id == user_id,
+                Task.deleted_at.is_(None),
+                or_(
+                    Task.status == "pending",
+                    (Task.status == "completed") & (Task.completed_date == local_today),
+                ),
+            )
+            .order_by(
+                Category.id,
+                case((Task.status == "completed", 0), else_=1),
+                Task.id,
+            )
+        )
+
+        groups: dict[int, tuple[Category, list[Task]]] = {}
+        for category, task in rows.all():
+            if category.id not in groups:
+                groups[category.id] = (category, [])
+            groups[category.id][1].append(task)
+        return list(groups.values())
+    except ActiveTaskUserNotFoundError:
+        raise
+    except Exception:
+        logger.exception("Failed to load dashboard tasks for Telegram user %s", telegram_id)
         raise
     finally:
         await session.close()

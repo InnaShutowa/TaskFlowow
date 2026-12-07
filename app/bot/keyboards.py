@@ -11,6 +11,7 @@ from aiogram.types import (
 
 def start_keyboard(*, main_menu: bool = False) -> InlineKeyboardMarkup:
     categories_callback_data = "categories:main" if main_menu else "categories"
+    tasks_callback_data = "tasks:main" if main_menu else "tasks"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -18,7 +19,7 @@ def start_keyboard(*, main_menu: bool = False) -> InlineKeyboardMarkup:
                     text="Категории",
                     callback_data=categories_callback_data,
                 ),
-                InlineKeyboardButton(text="Задачи", callback_data="tasks"),
+                InlineKeyboardButton(text="Задачи", callback_data=tasks_callback_data),
             ]
         ]
     )
